@@ -1,0 +1,16 @@
+{
+  "name": "ball-battle-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ball Battle Online 联机服务器：Node 内置模块实现的 HTTP + WebSocket 权威服务端，无第三方依赖",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node ../tests/verify_fixes.js && node ../tests/web_runtime_test.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "keywords": ["game", "websocket", "multiplayer", "agar"],
+  "license": "MIT"
+}

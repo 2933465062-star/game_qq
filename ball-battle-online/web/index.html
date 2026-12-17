@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>球球大作战 · 在线试玩</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#0d1220; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  #wrap { position:relative; width:100%; height:100%; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #bar { position:absolute; top:12px; left:50%; transform:translateX(-50%); display:flex; gap:8px; z-index:5;
+         background:rgba(6,10,22,.78); border:1px solid rgba(120,160,230,.28); border-radius:12px; padding:8px 12px; align-items:center; }
+  #bar button { border:0; border-radius:8px; padding:7px 14px; font-size:13px; font-weight:700; color:#fff; cursor:pointer; background:#2e7cf6; }
+  #bar button.s { background:#e95151; }
+  #bar button.g { background:#39456b; }
+  #bar span { font-size:12px; color:#9fb4d8; }
+  #netbar { position:absolute; top:58px; left:50%; transform:translateX(-50%); display:flex; gap:6px; z-index:5;
+            align-items:center; background:rgba(6,10,22,.72); border:1px solid rgba(120,160,230,.22);
+            border-radius:10px; padding:6px 10px; }
+  #netbar input { width:196px; border:1px solid rgba(120,160,230,.35); border-radius:7px; padding:6px 8px;
+                  background:rgba(10,16,32,.9); color:#dce8ff; font-size:12px; outline:none; }
+  #netbar button { border:0; border-radius:7px; padding:6px 12px; font-size:12px; font-weight:700; color:#fff; cursor:pointer; background:#39456b; }
+  #netbar button:hover { filter:brightness(1.15); }
+  #netStatus { font-size:12px; color:#9fb4d8; min-width:90px; text-align:center; }
+  #hint { position:absolute; left:50%; bottom:56px; transform:translateX(-50%); color:#8fa4c8; font-size:12px;
+          background:rgba(6,10,22,.7); padding:6px 14px; border-radius:20px; white-space:nowrap; pointer-events:none; z-index:4; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="bar">
+    <button id="btnSplit" class="s">分裂 (空格)</button>
+    <button id="btnEject">吐球 (J)</button>
+    <button id="btnRestart" class="g">重开</button>
+    <span>WASD / 方向键移动 · 鼠标按住拖动</span>
+  </div>
+  <div id="netbar">
+    <input id="wsUrl" value="ws://localhost:8787" placeholder="ws://局域网IP:8787" />
+    <button id="btnConnect" class="g">联机</button>
+    <button id="btnOffline" class="g">单机</button>
+    <span id="netStatus">单机模式</span>
+  </div>
+  <div id="hint">吃掉小球和比你小的球来变大，躲避大球 · 碰到绿色刺球会炸开</div>
+</div>
+
+<script>
+"use strict";
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W=0,H=0, DPR=Math.min(devicePixelRatio||1,2);
+
+const CFG = {
+  WORLD:3200, PELLETS:720, VIRUSES:20, BOTS:11,
+  START_MASS:42, PELLET_MASS:1, VIRUS_MASS:68, VIRUS_REWARD:38,
+  // 原版口径：质量>=32吐孢子消耗14、可长按连发；质量>=36可分身
+  EJECT_MASS:14, EJECT_LOSS:14, EJECT_MIN_MASS:32, EJECT_SPEED:520, EJECT_LOCK:250, EJECT_INTERVAL:110,
+  MIN_SPLIT:36, MAX_CELLS:16, SPLIT_SPEED:640, MERGE_DELAY:4000, MERGE_ANIM_DUR:0.55,
+  EAT_RATIO:1.12, DECAY_START:220,
+  COLORS:['#2e7cf6','#ef5350','#4caf50','#9c27b0','#ff9800','#00bcd4','#e91e63','#3f51b5','#cddc39','#795548','#009688','#ff7043'],
+  FOOD:['#ffb74d','#81d4fa','#ce93d8','#aed581','#ff8a80','#90caf9']
+};
+const rand=(a,b)=>a+Math.random()*(b-a);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(x1,y1,x2,y2)=>Math.hypot(x1-x2,y1-y2);
+const rOf=m=>Math.max(7,Math.sqrt(m)*4);
+const speedOf=m=>clamp(215/(1+m*0.001),72,240);
+// 原版体重单位：1克≈2质量分，千进制显示（克/千克/吨）
+function massLabel(m){const g=m/2;return g>=1000000?(g/1000000).toFixed(1)+'百万吨':g>=1000?(g/1000).toFixed(g>=10000?0:1)+'千克':Math.floor(g)+'克';}
+function shade(hex,f){
+  const n=parseInt(hex.slice(1),16), r=Math.round((n>>16)*f), g=Math.round(((n>>8)&255)*f), b=Math.round((n&255)*f);
+  return `rgb(${r},${g},${b})`;
+}
+function hexA(hex,a){
+  const n=parseInt(hex.slice(1),16);
+  return `rgba(${n>>16},${(n>>8)&255},${n&255},${a})`;
+}
+
+let cells=[], players=[], pellets=[], viruses=[], ejects=[], me=null;
+let timeMs=0, gameOver=false, camX=CFG.WORLD/2, camY=CFG.WORLD/2, zoom=1;
+let nextId=1;
+const respawn=new Map();
+
+// 联机状态：连接后客户端只上报输入 + 渲染服务器快照
+const net={ws:null,connected:false,id:0,lastSend:0,name:'玩家'+(Math.random()*900|0),
+           pending:{dx:0,dy:0,split:false,eject:false,ejectHeld:false}};
+let netStatusEl=null, wsUrlEl=null;
+function setNetStatus(text){ if(netStatusEl) netStatusEl.textContent=text; }
+function requestSplit(){ if(net.connected) net.pending.split=true; else me.wantSplit=true; }
+function requestEject(down){
+  if(net.connected){
+    if(down) net.pending.eject=true;
+    net.pending.ejectHeld=down;
+  }else{
+    if(down) me.wantEject=true;
+    me.ejectHeld=down;
+  }
+}
+
+function applyNetState(m){
+  if(m.type==='init'){
+    net.id=m.id;
+    pellets=m.pellets.map(u=>({x:u.x,y:u.y,color:u.color,shape:u.shape}));
+    viruses=m.viruses.map(v=>({x:v.x,y:v.y}));
+    net.connected=true;
+    setNetStatus('已连接 · 玩家'+m.id);
+    return;
+  }
+  if(m.type!=='state')return;
+  timeMs=m.t;
+  const list=[];
+  for(const pd of m.players){
+    const p=makePlayer(pd.id,pd.name,pd.color,!!pd.bot);
+    p.score=pd.score; p.dead=!!pd.dead;
+    p.cells=pd.cells.map(cd=>{
+      const c=makeCell(cd.x,cd.y,cd.mass,p);
+      c.fx=cd.fx; c.fy=cd.fy; c.netFade=cd.fade;
+      return c;
+    });
+    list.push(p);
+  }
+  players=list;
+  me=players.find(p=>p.id===net.id)||players[0]||me;
+  cells=[]; for(const p of players) cells.push(...p.cells);
+  ejects=m.ejects.map(e=>({x:e.x,y:e.y,mass:e.mass,color:e.color,ownerId:e.ownerId,createdAt:timeMs,vx:0,vy:0}));
+  viruses=m.viruses.map(v=>({x:v.x,y:v.y}));
+  for(const u of (m.pellets||[])) if(pellets[u.i]) pellets[u.i]={x:u.x,y:u.y,color:u.color,shape:u.shape};
+  gameOver=false;
+}
+
+function connectNet(){
+  const url=(wsUrlEl&&wsUrlEl.value.trim())||'ws://localhost:8787';
+  if(net.ws){ try{net.ws.close();}catch(_){} }
+  net.connected=false;
+  setNetStatus('连接中…');
+  let ws;
+  try{ ws=new WebSocket(url); }catch(e){ setNetStatus('地址无效'); return; }
+  net.ws=ws;
+  ws.onopen=()=>{ ws.send(JSON.stringify({type:'join',name:net.name})); setNetStatus('同步中…'); };
+  ws.onmessage=e=>{
+    let m; try{ m=JSON.parse(e.data); }catch(_){ return; }
+    if(m.type==='init'||m.type==='state') applyNetState(m);
+    else if(m.type==='system') setNetStatus(m.text);
+  };
+  ws.onclose=()=>{ if(net.ws===ws){ net.connected=false; net.ws=null; setNetStatus('已断开'); } };
+  ws.onerror=()=>setNetStatus('连接失败');
+}
+
+function disconnectNet(){
+  if(net.ws){ try{net.ws.close();}catch(_){} }
+  net.ws=null; net.connected=false; net.id=0;
+  net.pending.dx=0; net.pending.dy=0; net.pending.split=false;
+  net.pending.eject=false; net.pending.ejectHeld=false;
+  setNetStatus('单机模式');
+  reset();
+}
+
+function sendNetInput(){
+  if(!net.connected||!net.ws||net.ws.readyState!==1)return;
+  const now=performance.now();
+  if(now-net.lastSend<33)return;
+  net.lastSend=now;
+  net.ws.send(JSON.stringify({
+    type:'input',
+    dx:net.pending.dx, dy:net.pending.dy,
+    split:net.pending.split, eject:net.pending.eject, ejectHeld:net.pending.ejectHeld
+  }));
+  net.pending.split=false; net.pending.eject=false;
+}
+
+function makeCell(x,y,m,owner,vx=0,vy=0,delay=0){
+  return {x,y,mass:m,ownerId:owner.id,color:owner.color,name:owner.name,vx,vy,
+          fx:1,fy:0, // 每个球自己的朝向：吐球/分身都沿此方向（中吐/交叉吐的物理基础）
+          mergeAt:timeMs+delay,
+          // 融合动画：小球进入大球后开始滑入，逐渐缩小、大球逐渐变大，而非瞬间消失
+          mergingInto:null, mergeFromX:0, mergeFromY:0, mergeT:0, mergeStartMass:0,
+          netFade:1};
+}
+function makePlayer(id,name,color,isBot){
+  return {id,name,color,isBot,dead:false,cells:[],dx:0,dy:0,score:0,wantSplit:false,wantEject:false,ejectHeld:false,lastEjectAt:0,thinkAt:0};
+}
+function rndPos(){ return {x:rand(0,CFG.WORLD),y:rand(0,CFG.WORLD)}; }
+function newPellet(){ const p=rndPos(); return {x:p.x,y:p.y,color:CFG.FOOD[(Math.random()*CFG.FOOD.length)|0],shape:(Math.random()*3)|0}; }
+function newVirus(){ const p=rndPos(); return {x:p.x,y:p.y}; }
+
+function reset(){
+  cells=[]; players=[]; pellets=[]; viruses=[]; ejects=[]; respawn.clear();
+  timeMs=0; gameOver=false; nextId=1;
+  me=makePlayer(0,'你',CFG.COLORS[0],false);
+  me.cells.push(makeCell(CFG.WORLD/2,CFG.WORLD/2,CFG.START_MASS,me));
+  players.push(me);
+  const names=['小蓝','大火','绿巨人','紫龙','橙子','闪电','粉红豹','深海','柠檬','大地','岩浆'];
+  for(let i=0;i<CFG.BOTS;i++){
+    const p=makePlayer(nextId++,names[i%names.length],CFG.COLORS[(i+1)%CFG.COLORS.length],true);
+    let x,y,g=0;
+    do{ const q=rndPos(); x=q.x;y=q.y;g++; }while(dist(x,y,CFG.WORLD/2,CFG.WORLD/2)<520 && g<50);
+    p.cells.push(makeCell(x,y,CFG.START_MASS+Math.random()*120,p));
+    players.push(p);
+  }
+  for(let i=0;i<CFG.PELLETS;i++)pellets.push(newPellet());
+  for(let i=0;i<CFG.VIRUSES;i++)viruses.push(newVirus());
+  syncCells(); camX=CFG.WORLD/2; camY=CFG.WORLD/2;
+}
+function syncCells(){ cells=[]; for(const p of players) for(const c of p.cells) cells.push(c); }
+function totalMass(p){ let s=0; for(const c of p.cells)s+=c.mass; return s; }
+function center(p){ let m=0,x=0,y=0; for(const c of p.cells){x+=c.x*c.mass;y+=c.y*c.mass;m+=c.mass;} return m>0?{x:x/m,y:y/m}:{x:CFG.WORLD/2,y:CFG.WORLD/2}; }
+function ownerOf(id){ return players.find(p=>p.id===id); }
+function clampCell(c){ const r=rOf(c.mass); c.x=clamp(c.x,r,CFG.WORLD-r); c.y=clamp(c.y,r,CFG.WORLD-r); }
+
+// 每个球的实际朝向：跟随玩家方向；停球聚拢时外圈球朝向质心（原版中吐/交叉吐原理）
+function faceOf(c,p){
+  const len=Math.hypot(p.dx,p.dy);
+  if(len>=0.05) return {x:p.dx/len,y:p.dy/len};
+  const cc=center(p);
+  const gx=cc.x-c.x, gy=cc.y-c.y, gd=Math.hypot(gx,gy);
+  if(gd>1) return {x:gx/gd,y:gy/gd}; // 停球：外圈球朝内
+  return {x:c.fx||1,y:c.fy||0};
+}
+function split(p){
+  const snap=[...p.cells];
+  for(const c of snap){
+    if(p.cells.length>=CFG.MAX_CELLS)break;
+    if(c.mass<CFG.MIN_SPLIT)continue;
+    const half=c.mass/2; c.mass=half;
+    const f=faceOf(c,p); let dx=f.x,dy=f.y;
+    const off=rOf(c.mass)*0.7;
+    const nc=makeCell(c.x+dx*off,c.y+dy*off,half,p,dx*CFG.SPLIT_SPEED,dy*CFG.SPLIT_SPEED,CFG.MERGE_DELAY);
+    nc.fx=dx;nc.fy=dy;
+    p.cells.push(nc);
+    c.mergeAt=timeMs+CFG.MERGE_DELAY;
+  }
+  syncCells();
+}
+function eject(p){
+  for(const c of p.cells){
+    if(c.mass<CFG.EJECT_MIN_MASS)continue;
+    const f=faceOf(c,p); const dx=f.x,dy=f.y;
+    c.mass-=CFG.EJECT_LOSS;
+    ejects.push({x:c.x+dx*(rOf(c.mass)+6),y:c.y+dy*(rOf(c.mass)+6),vx:dx*CFG.EJECT_SPEED,vy:dy*CFG.EJECT_SPEED,color:p.color,ownerId:p.id,mass:CFG.EJECT_MASS,createdAt:timeMs});
+  }
+}
+function burst(c,p){
+  const room=CFG.MAX_CELLS-p.cells.length+1;
+  const n=clamp(room,1,5);
+  if(n<=1)return;
+  const share=c.mass/n; c.mass=share;
+  let dx=p.dx,dy=p.dy,len=Math.hypot(dx,dy);
+  if(len<0.05){dx=1;dy=0;}else{dx/=len;dy/=len;}
+  const base=Math.atan2(dy,dx);
+  for(let i=1;i<n;i++){
+    const a=base+(Math.PI*2*i/n)*0.55-(Math.PI*(n-2))*0.275;
+    p.cells.push(makeCell(c.x+Math.cos(a)*rOf(c.mass)*0.8,c.y+Math.sin(a)*rOf(c.mass)*0.8,share,p,
+      Math.cos(a)*CFG.SPLIT_SPEED*0.85,Math.sin(a)*CFG.SPLIT_SPEED*0.85,CFG.MERGE_DELAY));
+  }
+  c.vx=dx*CFG.SPLIT_SPEED*0.85; c.vy=dy*CFG.SPLIT_SPEED*0.85;
+  c.mergeAt=timeMs+CFG.MERGE_DELAY;
+}
+function botThink(p){
+  p.thinkAt=timeMs+rand(120,260);
+  let main=null; for(const c of p.cells) if(!main||c.mass>main.mass)main=c;
+  if(!main)return;
+  const cc=center(p);
+  let tx=0,ty=0,tw=0,px=0,py=0,pw=0;
+  for(const q of players){
+    if(q.id===p.id)continue;
+    for(const c of q.cells){
+      const d=dist(c.x,c.y,cc.x,cc.y); if(d>900||d<0.01)continue;
+      const w=1000/d;
+      if(c.mass>main.mass*CFG.EAT_RATIO){tx-=(c.x-cc.x)/d*w;ty-=(c.y-cc.y)/d*w;tw+=w;}
+      else if(main.mass>c.mass*CFG.EAT_RATIO*1.15){px+=(c.x-cc.x)/d*w;py+=(c.y-cc.y)/d*w;pw+=w;}
+    }
+  }
+  const step=Math.max(1,(CFG.PELLETS/90)|0);
+  for(let i=0;i<CFG.PELLETS;i+=step){
+    const f=pellets[i],d=dist(f.x,f.y,cc.x,cc.y);
+    if(d>1&&d<700){const w=220/d;px+=(f.x-cc.x)/d*w;py+=(f.y-cc.y)/d*w;pw+=w;}
+  }
+  if(tw>pw*1.2&&tw>0){p.dx=tx;p.dy=ty;}
+  else if(pw>0){p.dx=px;p.dy=py; if(main.mass>180&&pw>6&&Math.random()<0.04)p.wantSplit=true;}
+  else{const a=Math.atan2(cc.y-CFG.WORLD/2,cc.x-CFG.WORLD/2)+rand(-0.5,0.5);p.dx=Math.cos(a);p.dy=Math.sin(a);}
+  if(Math.random()<0.004)p.wantEject=true;
+}
+
+function update(dt){
+  if(gameOver)return;
+  dt=clamp(dt,0,0.05); timeMs+=dt*1000;
+  for(const p of players){
+    if(p.wantSplit){split(p);p.wantSplit=false;}
+    if(p.wantEject || (p.ejectHeld && timeMs-p.lastEjectAt>=CFG.EJECT_INTERVAL)){
+      eject(p); p.lastEjectAt=timeMs; p.wantEject=false;
+    }
+  }
+  const decay=Math.exp(-3.2*dt);
+  for(const p of players){
+    if(!p.cells.length)continue;
+    const raw=Math.hypot(p.dx,p.dy);
+    const len=raw>1?raw:1; // 摇杆力度：轻拉慢、拉满快（原版）；归一化方向但保留力度
+    const dx=p.dx/len, dy=p.dy/len;
+    const power=Math.min(1,raw); // 0=停球, 1=满速
+    // 原版：主球（最大）随摇杆走；其余分身始终缓慢朝主球滑入（不只停球时），
+    // 且质量小的球速度更快 → 移动中也会自然追上并融合。合体计时每球独立。
+    let main=p.cells[0]; for(const c of p.cells) if(c.mass>main.mass)main=c;
+    for(const c of p.cells){
+      if(c.mergingInto)continue; // 融合动画接管位置
+      const sp=speedOf(c.mass)*power;
+      c.x+=(dx*sp+c.vx)*dt; c.y+=(dy*sp+c.vy)*dt;
+      if(c!==main){
+        // 滑入速度：小球更快；越靠近主球越快，制造"被吸进去"的手感
+        const gx=main.x-c.x, gy=main.y-c.y, gd=Math.hypot(gx,gy);
+        if(gd>1){
+          const massBonus=clamp(main.mass/c.mass,0.6,2.2);
+          const gsp=speedOf(c.mass)*0.42*massBonus;
+          const gs=Math.min(gsp,gd*2.6);
+          c.x+=gx/gd*gs*dt; c.y+=gy/gd*gs*dt;
+        }
+      }
+      c.vx*=decay; c.vy*=decay;
+      if(c.mass>CFG.DECAY_START)c.mass-=c.mass*0.0016*dt;
+      clampCell(c);
+    }
+  }
+  // 原版：分身是有体积的实体，冷却期内不能互相重叠——互相推开保持贴合。
+  // 冷却结束后排斥解除，滑入力才能让小球穿入大球触发融合动画。融合中的球跳过。
+  for(const p of players){
+    const cs=p.cells;
+    for(let i=0;i<cs.length;i++)for(let j=i+1;j<cs.length;j++){
+      const a=cs[i],b=cs[j];
+      if(a.mergingInto||b.mergingInto)continue;
+      if(timeMs>=a.mergeAt&&timeMs>=b.mergeAt)continue; // 双方冷却结束→允许靠近融合
+      let dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+      if(d<0.01){dx=1;dy=0;d=0.01;} // 完全重合时随机撑开
+      const minD=(rOf(a.mass)+rOf(b.mass))*0.92;
+      if(d<minD){
+        const push=(minD-d)*0.5, ux=dx/d, uy=dy/d;
+        a.x-=ux*push; a.y-=uy*push; b.x+=ux*push; b.y+=uy*push;
+        clampCell(a); clampCell(b);
+      }
+    }
+  }
+  for(let i=ejects.length-1;i>=0;i--){
+    const e=ejects[i]; e.x+=e.vx*dt; e.y+=e.vy*dt; e.vx*=decay; e.vy*=decay;
+    if(e.x<0||e.y<0||e.x>CFG.WORLD||e.y>CFG.WORLD)ejects.splice(i,1);
+  }
+  syncCells();
+  const eaten=new Set();
+  for(const c of cells){
+    if(eaten.has(c)||c.mergingInto)continue;
+    for(let i=0;i<pellets.length;i++){
+      const f=pellets[i];
+      if(Math.abs(f.x-c.x)>rOf(c.mass)||Math.abs(f.y-c.y)>rOf(c.mass))continue;
+      if(dist(f.x,f.y,c.x,c.y)<rOf(c.mass)-3){c.mass+=CFG.PELLET_MASS;const o=ownerOf(c.ownerId);if(o)o.score+=CFG.PELLET_MASS;pellets[i]=newPellet();}
+    }
+  }
+  for(let i=ejects.length-1;i>=0;i--){
+    const e=ejects[i]; let consumed=false;
+    for(const c of cells){
+      if(eaten.has(c)||c.mergingInto)continue;
+      if(e.ownerId===c.ownerId&&timeMs-e.createdAt<CFG.EJECT_LOCK)continue;
+      if(c.mass<e.mass*CFG.EAT_RATIO)continue;
+      if(dist(e.x,e.y,c.x,c.y)<rOf(c.mass)-rOf(e.mass)*0.4){c.mass+=e.mass;const o=ownerOf(c.ownerId);if(o)o.score+=e.mass;consumed=true;break;}
+    }
+    if(consumed)ejects.splice(i,1);
+  }
+  for(const a of cells){
+    if(eaten.has(a)||a.mergingInto)continue;
+    for(const b of cells){
+      if(a===b||eaten.has(b)||b.mergingInto||a.ownerId===b.ownerId)continue;
+      if(a.mass<=b.mass*CFG.EAT_RATIO)continue;
+      const d=dist(a.x,a.y,b.x,b.y);
+      if(d<rOf(a.mass)-rOf(b.mass)*0.55){a.mass+=b.mass;const o=ownerOf(a.ownerId);if(o)o.score+=b.mass;eaten.add(b);}
+    }
+  }
+  const vr=rOf(CFG.VIRUS_MASS);
+  for(const v of viruses){
+    for(const c of cells){
+      if(eaten.has(c)||c.mergingInto)continue;
+      const d=dist(c.x,c.y,v.x,v.y);
+      if(d>rOf(c.mass)+vr*0.75)continue;
+      if(c.mass>=CFG.VIRUS_MASS*0.8){
+        const o=ownerOf(c.ownerId)||me;
+        c.mass+=CFG.VIRUS_MASS*0.45; o.score+=CFG.VIRUS_MASS*0.45;
+        burst(c,o);
+        const np=newVirus();v.x=np.x;v.y=np.y;
+      }
+      break;
+    }
+  }
+  if(eaten.size){ for(const p of players)p.cells=p.cells.filter(c=>!eaten.has(c)); syncCells(); }
+  // 细胞合并：原版是"小球中心进入大球→启动滑入融合动画→逐渐缩小并入大球"，不是瞬间消失
+  for(const p of players){
+    if(p.cells.length<2)continue;
+    for(const small of p.cells){
+      if(small.mergingInto||timeMs<small.mergeAt)continue;
+      for(const big of p.cells){
+        if(big===small||big.mergingInto||big.mass<small.mass*0.98)continue;
+        // 触发条件：小球中心进入大球内部（比"边缘相碰"更严格，才有滑入过程）
+        const d=dist(small.x,small.y,big.x,big.y);
+        if(d<rOf(big.mass)*0.82){
+          small.mergingInto=big;
+          small.mergeFromX=small.x; small.mergeFromY=small.y;
+          small.mergeStartMass=small.mass; small.mergeT=0;
+          break;
+        }
+      }
+    }
+  }
+  // 推进融合动画：小球滑向大球中心 + 质量渐次转移，全程约 MERGE_ANIM_DUR 秒
+  for(const p of players){
+    for(let i=p.cells.length-1;i>=0;i--){
+      const s=p.cells[i];
+      if(!s.mergingInto)continue;
+      const big=s.mergingInto;
+      s.mergeT+=dt/CFG.MERGE_ANIM_DUR;
+      const t=Math.min(1,s.mergeT), e=t*t*(3-2*t); // smoothstep：先慢后快再收尾
+      s.x=s.mergeFromX+(big.x-s.mergeFromX)*e;
+      s.y=s.mergeFromY+(big.y-s.mergeFromY)*e;
+      const newMass=s.mergeStartMass*(1-e);
+      big.mass+=(s.mass-newMass); s.mass=newMass;
+      if(t>=1){ big.mass+=s.mass; p.cells.splice(i,1); }
+    }
+  }
+  for(const p of players) if(p.isBot&&timeMs>=p.thinkAt)botThink(p);
+  for(const p of players){
+    if(p.cells.length===0){
+      if(!p.isBot)gameOver=true;
+      else if(!respawn.has(p.id)){p.score=0;respawn.set(p.id,timeMs+3000);}
+    }
+  }
+  for(const [id,at] of respawn){
+    if(timeMs>=at){const p=ownerOf(id);if(p)p.cells.push(makeCell(rand(0,CFG.WORLD),rand(0,CFG.WORLD),CFG.START_MASS,p));respawn.delete(id);}
+  }
+  syncCells();
+}
+
+function resize(){
+  DPR=Math.min(devicePixelRatio||1,2);
+  W=cv.clientWidth; H=cv.clientHeight;
+  cv.width=Math.max(1,(W*DPR)|0); cv.height=Math.max(1,(H*DPR)|0);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+const wx=x=>(x-camX)*zoom+W/2, wy=y=>(y-camY)*zoom+H/2;
+
+function render(){
+  const mass=totalMass(me);
+  const tz=clamp(155/(rOf(Math.max(10,mass))+95),0.36,1.35);
+  zoom+=(tz-zoom)*0.08;
+  const c=center(me); camX+=(c.x-camX)*0.12; camY+=(c.y-camY)*0.12;
+
+  ctx.fillStyle='#0d1220'; ctx.fillRect(0,0,W,H);
+  // 网格
+  ctx.strokeStyle='rgba(48,64,100,.55)'; ctx.lineWidth=1;
+  const grid=100*zoom;
+  if(grid>8){
+    ctx.beginPath();
+    for(let g=wx(0)%grid;g<W;g+=grid){ctx.moveTo(g,0);ctx.lineTo(g,H);}
+    for(let g=wy(0)%grid;g<H;g+=grid){ctx.moveTo(0,g);ctx.lineTo(W,g);}
+    ctx.stroke();
+  }
+  ctx.strokeStyle='rgb(80,120,200)';ctx.lineWidth=3;
+  ctx.strokeRect(wx(0),wy(0),CFG.WORLD*zoom,CFG.WORLD*zoom);
+
+  // 食物：原版是彩色小几何体（菱形/三角/圆）
+  const fr=Math.max(2.5,5.5*zoom);
+  for(const f of pellets){
+    const x=wx(f.x),y=wy(f.y);
+    if(x<-10||y<-10||x>W+10||y>H+10)continue;
+    ctx.fillStyle=f.color;ctx.beginPath();
+    if(f.shape===0){ // 菱形
+      ctx.moveTo(x,y-fr);ctx.lineTo(x+fr,y);ctx.lineTo(x,y+fr);ctx.lineTo(x-fr,y);ctx.closePath();
+    }else if(f.shape===1){ // 三角
+      ctx.moveTo(x,y-fr);ctx.lineTo(x+fr*0.9,y+fr*0.8);ctx.lineTo(x-fr*0.9,y+fr*0.8);ctx.closePath();
+    }else ctx.arc(x,y,fr*0.85,0,7); // 圆
+    ctx.fill();
+  }
+  // 吐出物
+  for(const e of ejects){ctx.fillStyle=e.color;ctx.beginPath();ctx.arc(wx(e.x),wy(e.y),Math.max(3,rOf(e.mass)*0.5*zoom),0,7);ctx.fill();}
+  // 刺球：原版是带锯齿的绿色齿轮圆盘
+  for(const v of viruses){
+    const x=wx(v.x),y=wy(v.y),r=rOf(CFG.VIRUS_MASS)*zoom;
+    if(x<-60||y<-60||x>W+60||y>H+60)continue;
+    ctx.fillStyle='#1f9e4f';ctx.beginPath();
+    const teeth=16;
+    for(let k=0;k<teeth*2;k++){
+      const a=Math.PI*2*k/(teeth*2);
+      const rr=(k%2===0)?r*1.16:r*0.94;
+      const px=x+Math.cos(a)*rr, py=y+Math.sin(a)*rr;
+      if(k===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+    }
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle='#2db968';ctx.beginPath();ctx.arc(x,y,r*0.9,0,7);ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.18)';ctx.beginPath();ctx.arc(x-r*0.25,y-r*0.25,r*0.3,0,7);ctx.fill();
+  }
+  // 球球：径向渐变 + 光晕 + 描边 + 昵称 + 体重（对齐原版实机）
+  const sorted=[...cells].sort((a,b)=>a.mass-b.mass);
+  for(const cc of sorted){
+    const x=wx(cc.x),y=wy(cc.y),r=rOf(cc.mass)*zoom;
+    if(x+r<0||y+r<0||x-r>W||y-r>H)continue;
+    const isMe=cc.ownerId===me.id;
+    const fade=(cc.netFade!==undefined&&cc.netFade<1)?cc.netFade:(cc.mergingInto?clamp(1-cc.mergeT*0.75,0.25,1):1); // 融合中逐渐淡出
+    ctx.globalAlpha=fade;
+    // 外光晕
+    ctx.fillStyle=hexA(cc.color,0.18);ctx.beginPath();ctx.arc(x,y,r*1.14,0,7);ctx.fill();
+    // 主体径向渐变（高光在左上）
+    const g=ctx.createRadialGradient(x-r*0.35,y-r*0.4,r*0.08,x,y,r);
+    g.addColorStop(0,shade(cc.color,1.35));g.addColorStop(0.55,cc.color);g.addColorStop(1,shade(cc.color,0.6));
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();
+    // 描边：自己白边，他人暗边
+    ctx.strokeStyle=isMe?'rgba(255,255,255,.9)':'rgba(0,0,0,.35)';ctx.lineWidth=isMe?3:2;
+    ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.stroke();
+    // 高光点
+    ctx.fillStyle='rgba(255,255,255,.3)';ctx.beginPath();ctx.ellipse(x-r*0.32,y-r*0.38,r*0.24,r*0.15,-0.5,0,7);ctx.fill();
+    // 昵称 + 体重分
+    if(r>20){
+      ctx.textAlign='center';ctx.fillStyle='#fff';
+      ctx.shadowColor='rgba(0,0,0,.8)';ctx.shadowBlur=4;
+      ctx.font=`700 ${clamp(r*0.30,13,36)}px sans-serif`;ctx.fillText(cc.name,x,y-r*0.05);
+      ctx.shadowBlur=0;
+      if(r>34){ctx.fillStyle='rgba(255,255,255,.9)';ctx.font=`600 ${clamp(r*0.2,11,22)}px sans-serif`;ctx.fillText(massLabel(cc.mass),x,y+r*0.38);}
+    }
+    ctx.globalAlpha=1;
+  }
+  // 玩家方向箭头（原版球体旁的 >>> 指示）
+  if(!gameOver&&me.cells.length){
+    const main=[...me.cells].sort((a,b)=>b.mass-a.mass)[0];
+    const mx=wx(main.x),my=wy(main.y),mr=rOf(main.mass)*zoom;
+    const f=faceOf(main,me);
+    ctx.strokeStyle='rgba(255,120,120,.85)';ctx.lineWidth=3;
+    for(let k=0;k<3;k++){
+      const sx=mx+f.x*(mr+14+k*14), sy=my+f.y*(mr+14+k*14);
+      const px=-f.y, py=f.x;
+      ctx.beginPath();ctx.moveTo(sx+px*8,sy+py*8);ctx.lineTo(sx-f.x*9,sy-f.y*9);ctx.lineTo(sx-px*8,sy-py*8);ctx.stroke();
+    }
+  }
+  drawHud(mass);
+}
+
+function roundRect(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+
+function drawHud(mass){
+  const pad=24;
+  ctx.fillStyle='rgba(0,0,0,.55)';roundRect(pad-12,36,320,108,18);ctx.fill();
+  ctx.textAlign='left';ctx.fillStyle='#fff';ctx.font='700 32px sans-serif';ctx.fillText(`体重 ${massLabel(mass)}`,pad,74);
+  ctx.fillStyle='#b4d2ff';ctx.font='600 22px sans-serif';ctx.fillText(`积分 ${Math.floor(me.score)}   排名 ${rank(me)}`,pad,108);
+
+  const bx=W-300;
+  ctx.fillStyle='rgba(0,0,0,.55)';roundRect(bx-12,36,W-bx+pad-12+24,214,18);ctx.fill();
+  ctx.fillStyle='#ffd778';ctx.font='700 24px sans-serif';ctx.fillText('排行榜',bx,68);
+  let y=102;
+  for(const [i,p] of board().entries()){
+    ctx.fillStyle=p.id===me.id?'#78e6a0':'#fff';ctx.font='600 22px sans-serif';
+    ctx.fillText(`${i+1}. ${p.name}`,bx,y);
+    ctx.textAlign='right';ctx.fillText(massLabel(totalMass(p)),W-pad,y);ctx.textAlign='left';y+=32;
+  }
+
+  const ms=140,mx=W-ms-pad,my=250;
+  ctx.fillStyle='rgba(0,0,0,.5)';roundRect(mx-6,my-6,ms+12,ms+12,12);ctx.fill();
+  ctx.strokeStyle='rgba(90,130,200,.8)';ctx.lineWidth=2;ctx.strokeRect(mx,my,ms,ms);
+  for(const p of players)for(const cc of p.cells){
+    ctx.fillStyle=cc.color;ctx.beginPath();
+    ctx.arc(mx+cc.x/CFG.WORLD*ms,my+cc.y/CFG.WORLD*ms,Math.max(2,rOf(cc.mass)*ms/CFG.WORLD*3),0,7);ctx.fill();
+  }
+
+  if(joy.active){
+    ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=6;ctx.beginPath();ctx.arc(joy.bx,joy.by,joy.radius,0,7);ctx.stroke();
+    ctx.fillStyle='rgba(120,180,255,.55)';ctx.beginPath();ctx.arc(joy.kx,joy.ky,48,0,7);ctx.fill();
+  }
+  if(timeMs<7000){
+    ctx.fillStyle='rgba(0,0,0,.6)';roundRect(W/2-300,H-52,W/2+300,H-8,16);ctx.fill();
+    ctx.textAlign='center';ctx.fillStyle='#fff';ctx.font='600 22px sans-serif';
+    ctx.fillText('WASD / 方向键 / 鼠标拖动移动 · 空格分裂 · J 吐球',W/2,H-19);
+  }
+  if(net.connected&&me&&me.dead){
+    ctx.fillStyle='rgba(0,0,0,.72)';ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';ctx.fillStyle='#ff7878';ctx.font='800 56px sans-serif';ctx.fillText('你被吃掉了！',W/2,H/2-40);
+    ctx.fillStyle='#fff';ctx.font='600 26px sans-serif';ctx.fillText('即将复活，观战中…',W/2,H/2+22);
+  }
+  if(gameOver){
+    ctx.fillStyle='rgba(0,0,0,.75)';ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';ctx.fillStyle='#ff7878';ctx.font='800 64px sans-serif';ctx.fillText('你被吃掉了！',W/2,H/2-50);
+    ctx.fillStyle='#fff';ctx.font='600 28px sans-serif';ctx.fillText(`积分 ${Math.floor(me.score)} · 点击任意处重新开始`,W/2,H/2+24);
+  }
+}
+function board(){return [...players].sort((a,b)=>totalMass(b)-totalMass(a)).slice(0,5);}
+function rank(p){return [...players].sort((a,b)=>totalMass(b)-totalMass(a)).indexOf(p)+1;}
+
+// 输入
+const keys={};
+addEventListener('keydown',e=>{
+  if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault();
+  keys[e.code]=true;
+  if(e.code==='Space'&&!gameOver)requestSplit();
+  if(e.code==='KeyJ'&&!gameOver)requestEject(true);
+});
+addEventListener('keyup',e=>{keys[e.code]=false;if(e.code==='KeyJ')requestEject(false);});
+function keyDir(){
+  let x=0,y=0;
+  if(keys.KeyA||keys.ArrowLeft)x--; if(keys.KeyD||keys.ArrowRight)x++;
+  if(keys.KeyW||keys.ArrowUp)y--; if(keys.KeyS||keys.ArrowDown)y++;
+  const l=Math.hypot(x,y); return l>0?{x:x/l,y:y/l}:null;
+}
+
+const joy={active:false,id:-1,bx:0,by:0,kx:0,ky:0,radius:110,moved:false};
+let joyHoldDir=false; // 摇杆拖动松手后保持方向；键盘松开则停球（触发分身聚拢）
+function pointerPos(e){const r=cv.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top};}
+function startJoy(x,y,id){joy.active=true;joy.id=id;joy.bx=x;joy.by=y;joy.kx=x;joy.ky=y;joy.moved=false;joyHoldDir=false;}
+function moveJoy(x,y){
+  if(Math.hypot(x-joy.bx,y-joy.by)>18)joy.moved=true;
+  let dx=x-joy.bx,dy=y-joy.by,d=Math.hypot(dx,dy);
+  if(d>joy.radius){dx=dx/d*joy.radius;dy=dy/d*joy.radius;joy.kx=joy.bx+dx;joy.ky=joy.by+dy;}
+  else{joy.kx=x;joy.ky=y;}
+  me.dx=dx/joy.radius;me.dy=dy/joy.radius;
+  net.pending.dx=me.dx;net.pending.dy=me.dy;
+}
+cv.addEventListener('pointerdown',e=>{
+  if(gameOver){reset();return;}
+  const p=pointerPos(e);
+  if(!joy.active)startJoy(p.x,p.y,e.pointerId);
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove',e=>{
+  if(joy.active&&e.pointerId===joy.id){const p=pointerPos(e);moveJoy(p.x,p.y);}
+});
+function endPointer(e){
+  if(joy.active&&e.pointerId===joy.id){
+    if(!joy.moved){me.dx=0;me.dy=0;joyHoldDir=false;} // 轻点回中停球 → 分身聚拢
+    else joyHoldDir=true;                              // 拖动后松手保持方向
+    joy.active=false;joy.id=-1;
+  }
+}
+cv.addEventListener('pointerup',endPointer);
+cv.addEventListener('pointercancel',endPointer);
+const btnSplitEl=document.getElementById('btnSplit'), btnEjectEl=document.getElementById('btnEject');
+btnSplitEl.onclick=()=>{if(!gameOver)requestSplit();};
+btnEjectEl.onpointerdown=()=>{if(!gameOver)requestEject(true);};
+addEventListener('pointerup',()=>requestEject(false));
+document.getElementById('btnRestart').onclick=()=>{disconnectNet();};
+const btnConnectEl=document.getElementById('btnConnect');
+const btnOfflineEl=document.getElementById('btnOffline');
+netStatusEl=document.getElementById('netStatus');
+wsUrlEl=document.getElementById('wsUrl');
+if(window.NET_WS_URL&&wsUrlEl)wsUrlEl.value=window.NET_WS_URL;
+btnConnectEl.onclick=connectNet;
+btnOfflineEl.onclick=disconnectNet;
+
+let last=performance.now();
+function frame(now){
+  const dt=(now-last)/1000;last=now;
+  if(!gameOver){
+    const k=keyDir();
+    if(net.connected){
+      if(k){me.dx=k.x;me.dy=k.y;net.pending.dx=k.x;net.pending.dy=k.y;joyHoldDir=false;}
+      else if(!joy.active&&!joyHoldDir){me.dx=0;me.dy=0;net.pending.dx=0;net.pending.dy=0;}
+      sendNetInput();
+    }else{
+      if(k){me.dx=k.x;me.dy=k.y;joyHoldDir=false;}
+      // 键盘松开 / 摇杆轻点 → 停球（分身自动聚拢）；仅摇杆拖动松手保持方向
+      else if(!joy.active&&!joyHoldDir){me.dx=0;me.dy=0;}
+    }
+  }
+  if(!net.connected)update(dt);
+  render();requestAnimationFrame(frame);
+}
+addEventListener('resize',resize);
+resize();reset();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
